@@ -1,6 +1,6 @@
 # Shariah Holdings API
 
-A read-only FastAPI service for validated holdings of **SPUS**, **HLAL**, and **MNZL**, plus their deduplicated ticker union. Generated snapshots are committed to Git, so deployments need no database or writable filesystem.
+A read-only FastAPI service for validated holdings of **SPUS**, **HLAL**, and **MNZL**, plus their deduplicated ticker union and performance comparisons across Shariah-compliant indexes. Generated snapshots are committed to Git, so deployments need no database or writable filesystem.
 
 Current snapshot (official exports dated 2026-07-31): SPUS 216 · HLAL 211 · MNZL 487 · 531 unique symbols.
 
@@ -18,8 +18,36 @@ Interactive OpenAPI docs at `/docs` (schema at `/openapi.json`).
 - `GET /overlap` — pairwise/triple overlap counts
 - `GET /downloads/shariah-list.csv` — deduplicated allowlist
 - `GET /downloads/holdings.csv` — normalized fund positions
+- `GET /indexes` — Shariah indexes with trailing returns (1M–10Y, YTD, since launch) and risk; `category` = `us_equity` | `global_equity` | `sector` | `sukuk`
+- `GET /indexes/{index_id}` — one index with calendar-year returns and a month-end growth-of-100 series
+- `GET /indexes/compare?ids=a,b[,…]&start=YYYY-MM` — growth of 100 rebased over the months every selected index shares, with cumulative and annualized returns
 
 List responses default to 50 items (max 100 per page). Generation-backed GET responses use ETags and a five-minute revalidation cache.
+
+## Shariah index performance
+
+Index levels and constituents are licensed by their providers, so each index is measured through a listed ETF that tracks it. Returns therefore include fund fees and tracking error.
+
+| Category | Index | Proxy ETF |
+| --- | --- | --- |
+| US equity | S&P 500 Shariah Industry Exclusions | SPUS |
+| US equity | FTSE USA Shariah | HLAL |
+| US equity | Russell IdealRatings Manzil Halal USA Broad Market Custom | MNZL |
+| US equity | MSCI USA Islamic | ISDU (LSE, USD) |
+| US equity | MSCI USA Islamic Universal Screened Select | HIUS (LSE, GBP→USD) |
+| Global equity | MSCI World Islamic | ISDW (LSE, USD) |
+| Global equity | MSCI World Islamic Universal Screened Select | HIWS (LSE, GBP→USD) |
+| Global equity | MSCI Emerging Markets Islamic | ISDE (LSE, USD) |
+| Global equity | Dow Jones Islamic Market Developed Markets | IGDA (LSE, USD) |
+| Global equity | Dow Jones Islamic Market International Titans 100 | UMMA (actively managed) |
+| Global equity | S&P DM Ex-U.S. & EM 50/50 Shariah | SPWO |
+| Sector | S&P Global 1200 Shariah Information Technology Capped | SPTE |
+| Sector | S&P Global All Equity REIT Shariah Capped | SPRE |
+| Sukuk | Dow Jones Sukuk Total Return (ex-Reinvestment) | SPSK |
+
+The catalog lives in `src/shariah_holdings/indexes.py`. Returns use dividend- and split-adjusted daily closes from the Yahoo Finance chart API, converted to USD at daily GBP/USD where needed. This price source is unofficial; the fund issuers do not publish a common machine-readable price history.
+
+`python -m shariah_holdings.performance_cli [--dry-run]` writes `data/performance.json` atomically and independently of holdings generations. The refresh is fail-closed per run: any missing, mislabelled, stale (more than 7 days), or implausible series (a daily move above 25% after cleaning) aborts it and keeps the previous file. The only cleaning is auditable: a first print more than 10% from the next session, or an isolated spike that reverses the next day, is dropped and listed in that index's `dropped_observations`. In the scheduled workflow this step is `continue-on-error`, so a price-source outage never blocks a holdings refresh.
 
 ## Local development
 

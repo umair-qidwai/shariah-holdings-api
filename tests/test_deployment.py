@@ -36,6 +36,12 @@ def test_refresh_workflow_separates_read_only_validation_from_minimal_publish():
     assert "pip install --upgrade" not in script
     assert "-c constraints-ci.txt" in script
     assert "--mnzl-fallback-csv" in script
+    performance = next(step for step in workflow["jobs"]["validate"]["steps"]
+                       if "performance_cli" in step.get("run", ""))
+    assert performance["continue-on-error"] is True
+    validate_steps = [step.get("name") for step in workflow["jobs"]["validate"]["steps"]]
+    assert validate_steps.index(performance["name"]) < validate_steps.index(
+        "Verify generated API snapshot and floors")
     assert "sha256sum -c" in script
     assert "git rev-parse FETCH_HEAD" in script
     assert "git push" in publish["steps"][-1]["run"]

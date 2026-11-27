@@ -15,14 +15,19 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from .api_models import (
-    FundHoldingsPage, FundsResponse, Health, Metadata, OverlapResponse,
-    StockDetail, StocksPage,
+    FundHoldingsPage, FundsResponse, Health, IndexComparison, IndexDetail, IndexesResponse,
+    Metadata, OverlapResponse, StockDetail, StocksPage,
 )
+from .indexes import CATEGORIES
 from .models import TICKER_RE
+from .performance import PerformanceRepository, PerformanceSnapshot, PerformanceUnavailable
+from .performance import compare as compare_indexes
 from .repository import DataUnavailable, FUNDS, HoldingsRepository, Snapshot
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
+MAX_COMPARE = 20
+INDEX_DETAIL_ONLY = ("calendar_returns", "growth", "dropped_observations")
 TEMPLATES = Jinja2Templates(directory=Path(__file__).parent / "templates")
 ASSETS = Path(__file__).parent / "assets"
 EST = timezone(timedelta(hours=-5), name="EST")
@@ -41,6 +46,40 @@ def _snapshot(request: Request, repository: Annotated[HoldingsRepository, Depend
     snapshot = repository.load()
     request.state.generation = snapshot.generation
     return snapshot
+
+
+def _performance(request: Request) -> PerformanceSnapshot:
+    performance = request.app.state.performance.load()
+    request.state.generation = f"p{performance.digest}"
+    return performance
+
+
+def _optional_performance(request: Request) -> PerformanceSnapshot | None:
+    try:
+        return request.app.state.performance.load()
+    except PerformanceUnavailable:
+        return None
+
+
+def _performance_meta(performance: PerformanceSnapshot) -> dict[str, Any]:
+    document = performance.document
+    return {
+        "dataset": performance.digest,
+        "checked_at": document["checked_at"],
+        "base_currency": document["base_currency"],
+        "methodology": document["methodology"],
+        "price_source": document["price_source"],
+    }
+
+
+def _index_summary(item: Any) -> dict[str, Any]:
+    summary = {key: value for key, value in item.items() if key not in INDEX_DETAIL_ONLY}
+    summary["holdings_available"] = item["proxy"]["symbol"] in FUNDS
+    return summary
+
+
+def _percent(value: float | None) -> str:
+    return "—" if value is None else f"{value * 100:+.1f}%"
 
 
 def _meta(snapshot: Snapshot) -> dict[str, str]:
@@ -64,6 +103,7 @@ def _normalize_fund(fund: str, *, not_found: bool = False) -> str:
 
 
 TEMPLATES.env.filters["est"] = _checked_at_est
+TEMPLATES.env.filters["pct"] = _percent
 
 
 def _holding(row: dict[str, str]) -> dict[str, str | None]:
@@ -136,10 +176,12 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     directory = Path(configured) if configured else Path(__file__).resolve().parents[2] / "data"
     app = FastAPI(
         title="Shariah Holdings API",
-        description="Read-only validated holdings for SPUS, HLAL, and MNZL.",
+        description="Read-only validated holdings for SPUS, HLAL, and MNZL, plus performance "
+                    "comparisons across Shariah-compliant indexes.",
         version="0.1.0",
     )
     app.state.repository = HoldingsRepository(directory)
+    app.state.performance = PerformanceRepository(directory)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -190,14 +232,32 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     async def unavailable(_: Request, __: DataUnavailable) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "Authoritative data is unavailable"})
 
+    @app.exception_handler(PerformanceUnavailable)
+    async def performance_unavailable(_: Request, __: PerformanceUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Performance data is unavailable"})
+
     @app.get("/", include_in_schema=False)
     def homepage(request: Request, snapshot: Annotated[Snapshot, Depends(_snapshot)]):
         overlap = _overlap(snapshot)
         funds = {item["fund"]: item for item in snapshot.metadata["funds"]}
+        performance = _optional_performance(request)
+        # The page combines both datasets, so its ETag must change with either one.
+        request.state.generation = f"{snapshot.generation}.{performance.digest if performance else 'none'}"
+        index_groups = []
+        if performance is not None:
+            labels = {
+                "us_equity": "US equity", "global_equity": "Global & international equity",
+                "sector": "Sector", "sukuk": "Sukuk (Islamic fixed income)",
+            }
+            for category in CATEGORIES:
+                rows = [item for item in performance.indexes if item["category"] == category]
+                if rows:
+                    index_groups.append((labels[category], rows))
         return TEMPLATES.TemplateResponse(
             request=request,
             name="index.html",
-            context={"snapshot": snapshot, "overlap": overlap, "funds": funds},
+            context={"snapshot": snapshot, "overlap": overlap, "funds": funds,
+                     "performance": performance, "index_groups": index_groups},
         )
 
     @app.get("/assets/site.css", include_in_schema=False)
@@ -283,6 +343,53 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     @app.get("/overlap", tags=["stocks"], response_model=OverlapResponse)
     def overlap(snapshot: Annotated[Snapshot, Depends(_snapshot)]):
         return _overlap(snapshot)
+
+    @app.get("/indexes", tags=["indexes"], response_model=IndexesResponse, response_model_by_alias=True)
+    def indexes(
+        performance: Annotated[PerformanceSnapshot, Depends(_performance)],
+        category: Annotated[str | None, Query(max_length=20, description=", ".join(CATEGORIES))] = None,
+    ):
+        """Shariah-compliant indexes with trailing returns and risk, measured via a tracking ETF."""
+        items = [_index_summary(item) for item in performance.indexes]
+        if category is not None:
+            if category not in CATEGORIES:
+                raise HTTPException(status_code=422, detail=f"Unsupported category: {category}")
+            items = [item for item in items if item["category"] == category]
+        return {"items": items, **_performance_meta(performance)}
+
+    @app.get("/indexes/compare", tags=["indexes"], response_model=IndexComparison,
+             response_model_by_alias=True)
+    def compare(
+        performance: Annotated[PerformanceSnapshot, Depends(_performance)],
+        ids: Annotated[str, Query(max_length=2000, description="Comma-separated index ids (2 or more)")],
+        start: Annotated[str | None, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+                                           description="First month-end to include, YYYY-MM")] = None,
+    ):
+        """Growth of 100 at month-ends, rebased over the months every selected index shares."""
+        selected = list(dict.fromkeys(part.strip() for part in ids.split(",") if part.strip()))
+        if not 2 <= len(selected) <= MAX_COMPARE:
+            raise HTTPException(status_code=422, detail=f"Select between 2 and {MAX_COMPARE} indexes")
+        unknown = [index_id for index_id in selected if index_id not in performance.by_id]
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"Unknown index: {', '.join(unknown)}")
+        try:
+            result = compare_indexes(performance, selected, start)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {**result, **_performance_meta(performance)}
+
+    @app.get("/indexes/{index_id}", tags=["indexes"], response_model=IndexDetail,
+             response_model_by_alias=True)
+    def index_detail(index_id: str, performance: Annotated[PerformanceSnapshot, Depends(_performance)]):
+        """One index with calendar-year returns and its month-end growth-of-100 series."""
+        item = performance.by_id.get(index_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Index not found")
+        return {
+            **_index_summary(item),
+            **{key: item[key] for key in INDEX_DETAIL_ONLY},
+            **_performance_meta(performance),
+        }
 
     @app.get("/downloads/shariah-list.csv", tags=["downloads"])
     def shariah_csv(snapshot: Annotated[Snapshot, Depends(_snapshot)]):

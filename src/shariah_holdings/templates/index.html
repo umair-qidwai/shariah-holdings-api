@@ -45,6 +45,40 @@
     </article>
   </section>
 
+  <section class="section indexes" aria-labelledby="index-performance">
+    <h2 id="index-performance">Shariah index performance</h2>
+    {% if performance %}
+    <p>Total return in {{ performance.document.base_currency }} of the listed ETF that tracks each Shariah-compliant index. Index levels are licensed, so these proxy figures include fund fees and tracking error. 3Y, 5Y and since-launch returns are annualized. Prices checked <code>{{ performance.checked_at | est }}</code>.</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th scope="col">Index</th><th scope="col">ETF</th><th scope="col">YTD</th><th scope="col">1Y</th><th scope="col">3Y</th><th scope="col">5Y</th><th scope="col">Since launch</th><th scope="col">Max drawdown</th><th scope="col">As of</th></tr>
+        </thead>
+        {% for label, rows in index_groups %}
+        <tbody>
+          <tr class="group"><th scope="rowgroup" colspan="9">{{ label }}</th></tr>
+          {% for item in rows %}
+          <tr>
+            <th scope="row"><a href="/indexes/{{ item.id }}">{{ item.name }}</a><small>{{ item.provider }} · {{ item.region }}{% if item.management == "active" %} · active proxy{% endif %}</small></th>
+            <td><strong>{{ item.proxy.symbol }}</strong><small>since {{ item.first_date[:4] }}</small></td>
+            {% for key in ["ytd", "1y", "3y", "5y", "since_inception_annualized"] %}
+            {% set value = item.returns[key] %}
+            <td class="num{% if value is not none and value < 0 %} negative{% endif %}">{{ value | pct }}</td>
+            {% endfor %}
+            <td class="num negative">{{ item.risk.max_drawdown | pct }}</td>
+            <td class="num">{{ item.as_of }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+        {% endfor %}
+      </table>
+    </div>
+    <p class="fine">Prices: {{ performance.document.price_source.name }} (dividend- and split-adjusted closes). Compare any set over a shared window with <code>/indexes/compare?ids=…</code>; full series at <a href="/indexes">/indexes</a>. Not investment advice.</p>
+    {% else %}
+    <p>Index performance data is not available right now.</p>
+    {% endif %}
+  </section>
+
   <section class="section sources">
     <h2>Sources and as-of dates</h2>
     <ul>
